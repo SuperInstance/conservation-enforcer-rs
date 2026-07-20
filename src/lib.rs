@@ -676,7 +676,9 @@ impl FluxVM {
                 self.violation_reason_code = self.regs.get(1);
             }
             syscall::GET_BUDGET => {
-                self.regs.set(0, self.budget as u32);
+                // Clamp negative budget to 0 to prevent negative→large positive cast
+                let budget = self.budget.max(0);
+                self.regs.set(0, budget as u32);
             }
             syscall::GET_UNIQUE_RATIO => {
                 let lowered = self.output_text.to_lowercase();
