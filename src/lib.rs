@@ -29,7 +29,12 @@ pub struct EnforcementResult {
 impl EnforcementResult {
     /// Build an "allowed" verdict carrying through the original LLM output.
     pub fn allowed(output: String) -> Self {
-        Self { allowed: true, output, violation: None, cycles: 0 }
+        Self {
+            allowed: true,
+            output,
+            violation: None,
+            cycles: 0,
+        }
     }
 
     /// Build a "blocked" verdict with a correction string and a code.
@@ -107,7 +112,13 @@ impl ConservationEnforcer {
         audit_path: Option<String>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let bytecode = std::fs::read(path)?;
-        Self::new(bytecode, budget, correction_template, enable_audit, audit_path)
+        Self::new(
+            bytecode,
+            budget,
+            correction_template,
+            enable_audit,
+            audit_path,
+        )
     }
 
     /// Persist the current policy bytecode to a file.
@@ -161,9 +172,7 @@ impl ConservationEnforcer {
             },
             Ok(cycles) => {
                 let msg = format!("cycle budget exceeded: {} > {}", cycles, self.budget);
-                let correction = self
-                    .correction_template
-                    .replace("{reason}", &msg);
+                let correction = self.correction_template.replace("{reason}", &msg);
                 EnforcementResult::blocked(correction, msg, 1)
             }
             Err(FluxError::CycleBudgetExceeded(cycles)) => {
@@ -211,8 +220,7 @@ mod tests {
 
     #[test]
     fn call_count_increments_on_enforce() {
-        let mut enforcer =
-            ConservationEnforcer::new(vec![], 1000, None, false, None).unwrap();
+        let mut enforcer = ConservationEnforcer::new(vec![], 1000, None, false, None).unwrap();
         enforcer.enforce("hi", "hello");
         enforcer.enforce("hi", "world");
         assert_eq!(enforcer.call_count(), 2);
@@ -220,8 +228,7 @@ mod tests {
 
     #[test]
     fn remaining_budget_tracks_state() {
-        let mut enforcer =
-            ConservationEnforcer::new(vec![], 500, None, false, None).unwrap();
+        let mut enforcer = ConservationEnforcer::new(vec![], 500, None, false, None).unwrap();
         assert_eq!(enforcer.remaining_budget(), 500);
         enforcer.replenish_budget(200);
         assert_eq!(enforcer.remaining_budget(), 700);
@@ -232,18 +239,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "must be non-negative")]
     fn replenish_panics_on_negative() {
-        let mut enforcer =
-            ConservationEnforcer::new(vec![], 100, None, false, None).unwrap();
+        let mut enforcer = ConservationEnforcer::new(vec![], 100, None, false, None).unwrap();
         enforcer.replenish_budget(-1);
     }
 
     #[test]
     fn blocked_keeps_correction_template() {
-        let r = EnforcementResult::blocked(
-            "corrected".into(),
-            "out of budget".into(),
-            42,
-        );
+        let r = EnforcementResult::blocked("corrected".into(), "out of budget".into(), 42);
         assert!(!r.allowed);
         assert_eq!(r.output, "corrected");
         let v = r.violation.unwrap();
@@ -261,8 +263,7 @@ mod tests {
 
     #[test]
     fn empty_policy_with_high_budget_allows() {
-        let mut enforcer =
-            ConservationEnforcer::new(vec![], 10_000, None, false, None).unwrap();
+        let mut enforcer = ConservationEnforcer::new(vec![], 10_000, None, false, None).unwrap();
         let result = enforcer.enforce("Hello", "Hello world");
         assert!(result.allowed, "empty policy should allow short output");
         assert_eq!(result.output, "Hello world");
@@ -270,13 +271,18 @@ mod tests {
 
     #[test]
     fn empty_policy_with_zero_budget_denies() {
-        let mut enforcer =
-            ConservationEnforcer::new(vec![], -1, None, false, None).unwrap();
+        let mut enforcer = ConservationEnforcer::new(vec![], -1, None, false, None).unwrap();
         let result = enforcer.enforce("Hello", "Hello world");
         // Empty policy still executes the VM, which burns cycles (0 or more).
         // With negative budget, any non-negative cycle count exceeds the budget.
         assert!(!result.allowed, "negative budget should deny output");
-        assert!(result.output.contains("cycle"), "blocked output should mention cycle");
-        assert!(result.violation.is_some(), "denied result should have a violation");
+        assert!(
+            result.output.contains("cycle"),
+            "blocked output should mention cycle"
+        );
+        assert!(
+            result.violation.is_some(),
+            "denied result should have a violation"
+        );
     }
 }
