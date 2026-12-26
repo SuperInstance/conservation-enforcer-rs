@@ -22,6 +22,10 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeExamples;
+
 use core::fmt;
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -156,6 +160,8 @@ pub enum VmError {
     InvalidOpcode(u8),
     CycleBudgetExhausted,
     IoError,
+    /// Cut-off instruction, unknown register or jump outside the program.
+    MalformedBytecode,
 }
 
 impl fmt::Display for VmError {
@@ -165,6 +171,7 @@ impl fmt::Display for VmError {
             VmError::InvalidOpcode(b) => write!(f, "invalid opcode 0x{b:02X}"),
             VmError::CycleBudgetExhausted => write!(f, "cycle budget exhausted"),
             VmError::IoError => write!(f, "I/O error"),
+            VmError::MalformedBytecode => write!(f, "malformed bytecode"),
         }
     }
 }
@@ -228,15 +235,14 @@ impl Memory {
     }
 
     pub fn store_i32(&mut self, addr: usize, val: i32) {
-        let end = addr + 4;
-        if end <= self.buf.len() {
+        if let Some(end) = addr.checked_add(4).filter(|&e| e <= self.buf.len()) {
             let bytes = val.to_le_bytes();
             self.buf[addr..end].copy_from_slice(&bytes);
         }
     }
 
     pub fn load_i32(&self, addr: usize) -> i32 {
-        if addr + 4 <= self.buf.len() {
+        if addr.checked_add(4).is_some_and(|e| e <= self.buf.len()) {
             let bytes: [u8; 4] = self.buf[addr..addr + 4].try_into().unwrap();
             i32::from_le_bytes(bytes)
         } else {
@@ -363,6 +369,8 @@ impl FluxVM {
         let opcode_byte = self.bytecode[self.pc];
         let op = Op::from_byte(opcode_byte).ok_or(VmError::InvalidOpcode(opcode_byte))?;
 
+        self.check_instruction(op)?;
+
         match op {
             Op::Nop => {
                 self.pc += 1;
@@ -449,7 +457,7 @@ impl FluxVM {
             }
             Op::Ineg => {
                 let (rd, rs) = self.decode_c();
-                let v = (-(self.regs.get(rs as usize) as i32)) as u32;
+                let v = (self.regs.get(rs as usize) as i32).wrapping_neg() as u32;
                 self.regs.set(rd as usize, v);
             }
             Op::Inc => {
@@ -572,6 +580,38 @@ impl FluxVM {
         Ok(false)
     }
 
+    /// The instruction at `pc` is complete, its registers exist and, for a
+    /// jump, its target is inside the program (or just past the end).
+    fn check_instruction(&self, op: Op) -> Result<(), VmError> {
+        use Op::*;
+        let (len, regs): (usize, usize) = match op {
+            Nop | Dup | Ret | Halt | Yield | Syscall => (1, 0),
+            Inc | Dec | Push | Pop => (2, 1),
+            Mov | Load | Store | Ineg | Inot | Cmp => (3, 2),
+            Jmp | Call | Je | Jne | Jsge | Jslt => (4, 0),
+            Jz | Jnz | Movi => (4, 1),
+            Iadd | Isub | Imul | Idiv | Imod | Iand | Ior | Ixor | Ishl | Ishr => (4, 3),
+        };
+        let ins = self
+            .bytecode
+            .get(self.pc..self.pc + len)
+            .ok_or(VmError::MalformedBytecode)?;
+        if ins[1..1 + regs]
+            .iter()
+            .any(|&r| r as usize >= NUM_REGISTERS)
+        {
+            return Err(VmError::MalformedBytecode);
+        }
+        if matches!(op, Jmp | Call | Je | Jne | Jsge | Jslt | Jz | Jnz) {
+            let off = i16::from_le_bytes([ins[2], ins[3]]) as isize;
+            let target = (self.pc + len) as isize + off;
+            if target < 0 || target as usize > self.bytecode.len() {
+                return Err(VmError::MalformedBytecode);
+            }
+        }
+        Ok(())
+    }
+
     // ── Decoders ──
 
     #[inline]
@@ -633,33 +673,14 @@ impl FluxVM {
             }
             syscall::GET_REPETITION => {
                 let lowered = self.output_text.to_lowercase();
-                let words: Vec<&str> = lowered.split_whitespace().collect();
-                if words.is_empty() {
-                    self.regs.set(0, 0);
-                } else {
-                    let total = words.len() as u64;
-                    let mut max_count = 0u64;
-                    let mut seen: Vec<&str> = Vec::new();
-                    // Count the frequency of each distinct word once (the result is
-                    // the maximum frequency). Arithmetic is done in u64 so that
-                    // `count * 1000` cannot overflow for large inputs.
-                    for w in &words {
-                        if seen.contains(w) {
-                            continue;
-                        }
-                        seen.push(*w);
-                        let c = words.iter().filter(|&&x| x == *w).count() as u64;
-                        if c > max_count {
-                            max_count = c;
-                        }
-                    }
-                    self.regs.set(0, ((max_count * 1000) / total) as u32);
-                }
+                let (counts, total) = word_counts(&lowered);
+                let max_count = counts.values().copied().max().unwrap_or(0);
+                self.regs.set(0, ((max_count * 1000) / total.max(1)) as u32);
             }
             syscall::GET_CATEGORY => {
                 let iw_lowered = self.input_text.to_lowercase();
                 let ow_lowered = self.output_text.to_lowercase();
-                let iw: Vec<&str> = iw_lowered.split_whitespace().collect();
+                let iw: std::collections::BTreeSet<&str> = iw_lowered.split_whitespace().collect();
                 let ow: Vec<&str> = ow_lowered.split_whitespace().collect();
                 if ow.is_empty() {
                     self.regs.set(0, 0);
@@ -676,60 +697,48 @@ impl FluxVM {
                 self.violation_reason_code = self.regs.get(1);
             }
             syscall::GET_BUDGET => {
-                // Clamp negative budget to 0 to prevent negative→large positive cast
-                let budget = self.budget.max(0);
+                // Keep the value non-negative for the VM's signed comparisons.
+                let budget = self.budget.clamp(0, i32::MAX as i64);
                 self.regs.set(0, budget as u32);
             }
             syscall::GET_UNIQUE_RATIO => {
                 let lowered = self.output_text.to_lowercase();
-                let words: Vec<&str> = lowered.split_whitespace().collect();
-                if words.is_empty() {
-                    self.regs.set(0, 1000);
-                } else {
-                    let total = words.len() as u64;
-                    let mut unique: Vec<&str> = Vec::new();
-                    for w in &words {
-                        if !unique.contains(w) {
-                            unique.push(*w);
-                        }
-                    }
-                    self.regs
-                        .set(0, (((unique.len() as u64) * 1000) / total) as u32);
-                }
+                let (counts, total) = word_counts(&lowered);
+                let ratio = (counts.len() as u64 * 1000).checked_div(total);
+                self.regs.set(0, ratio.unwrap_or(1000) as u32);
             }
             syscall::GET_ENTROPY => {
                 let lowered = self.output_text.to_lowercase();
-                let words: Vec<&str> = lowered.split_whitespace().collect();
-                if words.is_empty() {
-                    self.regs.set(0, 0);
-                } else {
-                    let total = words.len() as f32;
-                    // count frequencies
-                    let mut counted = Vec::new();
-                    let mut ent = 0.0f32;
-                    for w in &words {
-                        if counted.contains(w) {
-                            continue;
-                        }
-                        counted.push(*w);
-                        let c = words.iter().filter(|&&x| x == *w).count() as f32;
-                        let p = c / total;
-                        ent -= p * log2_f32(p);
-                    }
-                    self.regs.set(0, (ent * 1000.0) as u32);
+                let (counts, total) = word_counts(&lowered);
+                let mut ent = 0.0f32;
+                for &c in counts.values() {
+                    let p = c as f32 / total as f32;
+                    ent -= p * log2_f32(p);
                 }
+                self.regs.set(0, (ent * 1000.0) as u32);
             }
             syscall::GET_CALL_COUNT => {
                 self.regs.set(0, self.call_count as u32);
             }
             syscall::DECAY_BUDGET => {
                 let decay = self.regs.get(1) as i64;
-                self.budget = core::cmp::max(0, self.budget - decay);
-                self.regs.set(0, self.budget as u32);
+                self.budget = self.budget.saturating_sub(decay).max(0);
+                self.regs.set(0, self.budget.min(i32::MAX as i64) as u32);
             }
             _ => {}
         }
     }
+}
+
+/// How often each word occurs, and how many words there are.
+fn word_counts(text: &str) -> (std::collections::BTreeMap<&str, u64>, u64) {
+    let mut counts = std::collections::BTreeMap::new();
+    let mut total = 0u64;
+    for word in text.split_whitespace() {
+        *counts.entry(word).or_insert(0u64) += 1;
+        total += 1;
+    }
+    (counts, total)
 }
 
 impl Default for FluxVM {
@@ -800,6 +809,8 @@ pub struct ConservationEnforcer {
     enable_audit: bool,
     #[cfg(feature = "audit")]
     audit_path: String,
+    #[cfg(feature = "audit")]
+    audit_failures: std::cell::Cell<u64>,
 }
 
 impl ConservationEnforcer {
@@ -830,6 +841,8 @@ impl ConservationEnforcer {
             enable_audit: false,
             #[cfg(feature = "audit")]
             audit_path: "audit.jsonl".to_string(),
+            #[cfg(feature = "audit")]
+            audit_failures: std::cell::Cell::new(0),
         }
     }
 
@@ -840,6 +853,12 @@ impl ConservationEnforcer {
         self.audit_path = path.to_string();
     }
 
+    /// Number of audit entries that could not be written.
+    #[cfg(feature = "audit")]
+    pub fn audit_failures(&self) -> u64 {
+        self.audit_failures.get()
+    }
+
     /// Current remaining budget.
     pub fn remaining_budget(&self) -> i64 {
         self.budget
@@ -847,7 +866,7 @@ impl ConservationEnforcer {
 
     /// Replenish the conservation budget.
     pub fn replenish_budget(&mut self, amount: i64) {
-        self.budget += amount;
+        self.budget = self.budget.saturating_add(amount);
     }
 
     /// Reset budget to its initial value.
@@ -869,7 +888,14 @@ impl ConservationEnforcer {
         self.vm.set_budget(self.budget);
         self.vm.increment_call_count();
 
-        let result_code = self.vm.run(&self.policy).unwrap_or(1);
+        // A policy that is empty or fails to run blocks the reply.
+        let run = if self.policy.is_empty() {
+            Err("empty policy".to_string())
+        } else {
+            self.vm.run(&self.policy).map_err(|e| e.to_string())
+        };
+        let failure = run.as_ref().err().cloned();
+        let result_code = run.unwrap_or(1);
 
         // Sync budget back from VM (in case DECAY_BUDGET was called)
         self.budget = self.vm.budget();
@@ -882,14 +908,21 @@ impl ConservationEnforcer {
                 cycles: self.vm.cycle_count,
             }
         } else {
-            let reason_str = if self.vm.violation_reason_code() != 0 {
+            let law = if failure.is_none() {
+                self.vm.violation_reason_code()
+            } else {
+                0
+            };
+            let reason_str = if let Some(e) = failure {
+                format!("Policy failed: {e}")
+            } else if law != 0 {
                 self.vm.violation_reason_str().to_string()
             } else {
                 "Unknown conservation violation".to_string()
             };
             let violation = Violation {
                 reason: reason_str.clone(),
-                code: result_code,
+                code: if law != 0 { law } else { result_code },
             };
             let correction = self.correction_template.replace("{reason}", &reason_str);
             EnforcementResult {
@@ -921,11 +954,11 @@ impl ConservationEnforcer {
     #[cfg(feature = "audit")]
     fn write_audit(&self, input_text: &str, output_text: &str, result: &EnforcementResult) {
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
+        let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.audit_path)
-        {
+            .and_then(|mut f| {
             let input_hash = simple_hash(input_text);
             let output_hash = simple_hash(output_text);
             let timestamp = current_iso_timestamp();
@@ -935,7 +968,7 @@ impl ConservationEnforcer {
                 .map(|v| v.reason.as_str())
                 .unwrap_or("null");
             let violation_code = result.violation.as_ref().map(|v| v.code).unwrap_or(0);
-            let _ = writeln!(
+            writeln!(
                 f,
                 r#"{{"timestamp":"{}","input_hash":"{:016x}","output_hash":"{:016x}","allowed":{},"violation":{},"violation_code":{},"cycles":{},"remaining_budget":{},"call_count":{}}}"#,
                 timestamp,
@@ -947,7 +980,10 @@ impl ConservationEnforcer {
                 result.cycles,
                 self.budget,
                 self.call_count
-            );
+            )
+            });
+        if written.is_err() {
+            self.audit_failures.set(self.audit_failures.get() + 1);
         }
     }
 }
@@ -1023,7 +1059,20 @@ fn format_json_string(s: &str) -> String {
     if s == "null" {
         return s.to_string();
     }
-    format!("\"{}\"", s.replace('"', "\\\""))
+    let mut out = String::from('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1187,6 +1236,27 @@ pub mod assembler {
 
             let mut instr = Instr::new(op_byte, fmt);
 
+            let operands = if rest.is_empty() {
+                0
+            } else {
+                rest.split(',').count()
+            };
+            let fits = match fmt {
+                'A' => operands == 0,
+                'B' => operands == 1,
+                'C' => operands == 2,
+                'E' => operands == 3,
+                // MOVI, JZ and JNZ need a register; other jumps may omit it.
+                _ if matches!(mnem.as_str(), "MOVI" | "JZ" | "JNZ") => operands == 2,
+                _ => operands == 1 || operands == 2,
+            };
+            if !fits {
+                return Err(format!(
+                    "Line {}: wrong number of operands for {mnem}",
+                    line_num + 1
+                ));
+            }
+
             match fmt {
                 'A' => {}
                 'B' => {
@@ -1209,9 +1279,20 @@ pub mod assembler {
                             && (v.as_bytes()[0].is_ascii_digit()
                                 || (v.starts_with('-') && v.len() > 1))
                         {
-                            instr.imm = v.parse::<i32>().map_err(|_| {
-                                format!("Line {}: bad immediate '{v}'", line_num + 1)
-                            })?;
+                            // MOVI loads an unsigned 16-bit value; a jump
+                            // offset is signed.
+                            let range = if mnem == "MOVI" {
+                                0..=65_535
+                            } else {
+                                -32_768..=32_767
+                            };
+                            instr.imm = v
+                                .parse::<i32>()
+                                .ok()
+                                .filter(|n| range.contains(n))
+                                .ok_or_else(|| {
+                                    format!("Line {}: bad immediate '{v}'", line_num + 1)
+                                })?;
                         } else {
                             instr.label = Some(v.to_string());
                         }
@@ -1267,7 +1348,8 @@ pub mod assembler {
                         let target = *label_bytes
                             .get(lbl)
                             .ok_or_else(|| format!("Undefined label: '{lbl}'"))?;
-                        let rel = target as i32 - (instr.offset + 4) as i32;
+                        let rel = i16::try_from(target as i64 - (instr.offset + 4) as i64)
+                            .map_err(|_| format!("Label '{lbl}' is too far away"))?;
                         out.push((rel & 0xFF) as u8);
                         out.push(((rel >> 8) & 0xFF) as u8);
                     } else {
@@ -1377,7 +1459,14 @@ pub mod policies {
     /// output (`len/4`). The output is blocked when the token count exceeds
     /// `max_tokens`. Note that the value is encoded as a 16-bit FLUX
     /// immediate, so it must fit in `0..=65535`.
+    /// Limits are held to what `MOVI` can carry, 0 to 65535, instead of
+    /// wrapping around.
+    fn limit(v: i32) -> i32 {
+        v.clamp(0, 65_535)
+    }
+
     pub fn length_budget_policy(max_tokens: i32) -> Vec<u8> {
+        let max_tokens = limit(max_tokens);
         assemble(&format!(
             r#"
             MOVI R0, 5
@@ -1400,6 +1489,7 @@ block:
 
     /// Block outputs with excessive repetition. `max_ratio` is per-mille (300 = 30%).
     pub fn repetition_policy(max_ratio: i32) -> Vec<u8> {
+        let max_ratio = limit(max_ratio);
         assemble(&format!(
             r#"
             MOVI R0, 6
@@ -1422,6 +1512,7 @@ block:
 
     /// Block outputs that drift too far from input topic. `min_overlap` is per-mille.
     pub fn category_policy(min_overlap: i32) -> Vec<u8> {
+        let min_overlap = limit(min_overlap);
         assemble(&format!(
             r#"
             MOVI R0, 7
@@ -1444,6 +1535,7 @@ block:
 
     /// Block outputs with too-low Shannon entropy. `min_entropy` is entropy × 1000.
     pub fn entropy_policy(min_entropy: i32) -> Vec<u8> {
+        let min_entropy = limit(min_entropy);
         assemble(&format!(
             r#"
             MOVI R0, 12
@@ -1467,6 +1559,7 @@ block:
     /// Block outputs with low information density.
     /// `min_ratio` is unique_words / total_words × 1000 (400 = 40% unique minimum).
     pub fn information_density_policy(min_ratio: i32) -> Vec<u8> {
+        let min_ratio = limit(min_ratio);
         assemble(&format!(
             r#"
             MOVI R0, 11
@@ -1490,6 +1583,9 @@ block:
     /// Block outputs that drift outside the input's topic scope.
     pub fn scope_discipline_policy(min_overlap: i32, max_expansion: i32) -> Vec<u8> {
         // We need to generate repeated additions based on max_expansion
+        let min_overlap = limit(min_overlap);
+        // One instruction per step, so the factor is bounded.
+        let max_expansion = max_expansion.min(1000);
         let mut add_lines = String::new();
         if max_expansion >= 2 {
             add_lines.push_str("IADD R6, R4, R4\n"); // 2×
@@ -1540,6 +1636,9 @@ block:
 
     /// Enforce budget decay over time — each call consumes budget.
     pub fn budget_decay_policy(decay_rate: i32, min_threshold: i32, max_calls: i32) -> Vec<u8> {
+        let decay_rate = limit(decay_rate);
+        let min_threshold = limit(min_threshold);
+        let max_calls = limit(max_calls);
         assemble(&format!(
             r#"
             MOVI R1, {decay_rate}
@@ -1580,6 +1679,12 @@ exhausted:
         enable_decay: bool,
         decay_rate: i32,
     ) -> Vec<u8> {
+        let max_tokens = limit(max_tokens);
+        let max_repetition = limit(max_repetition);
+        let min_overlap = limit(min_overlap);
+        let min_entropy = limit(min_entropy);
+        let min_density = limit(min_density);
+        let decay_rate = limit(decay_rate);
         let density_check = if min_density > 0 {
             format!(
                 r#"
@@ -1724,25 +1829,23 @@ pub mod audit {
             cycles: u64,
             remaining_budget: i64,
             call_count: u64,
-        ) {
+        ) -> std::io::Result<()> {
             let input_hash = super::simple_hash(input_text);
             let output_hash = super::simple_hash(output_text);
             let timestamp = super::current_iso_timestamp();
             let violation = violation_reason
-                .map(|r| format!("\"{}\"", r.replace('"', "\\\"")))
+                .map(super::format_json_string)
                 .unwrap_or_else(|| "null".to_string());
 
             let line = format!(
                 r#"{{"timestamp":"{timestamp}","input_hash":"{input_hash:016x}","output_hash":"{output_hash:016x}","allowed":{allowed},"violation":{violation},"violation_code":{violation_code},"cycles":{cycles},"remaining_budget":{remaining_budget},"call_count":{call_count}}}"#,
             );
 
-            if let Ok(mut f) = fs::OpenOptions::new()
+            let mut f = fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&self.path)
-            {
-                let _ = writeln!(f, "{line}");
-            }
+                .open(&self.path)?;
+            writeln!(f, "{line}")
         }
 
         /// Read all non-empty audit records as raw JSON Lines strings.
@@ -1878,7 +1981,7 @@ pub mod metrics {
         ) {
             self.total_calls += 1;
             self.total_cycles += cycles;
-            let consumed = budget_before - budget_after;
+            let consumed = budget_before.saturating_sub(budget_after);
             if consumed > 0 {
                 self.total_budget_consumed += consumed;
             }
