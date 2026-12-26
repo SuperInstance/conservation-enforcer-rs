@@ -1,9 +1,9 @@
 [package]
 name = "conservation-enforcer-rs"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
-description = "Conservation-law enforcement for LLM outputs, backed by a FLUX bytecode policy VM"
-license = "MIT OR Apache-2.0"
+description = "Passes LLM output through only if a FLUX bytecode policy halts within a cycle limit. Does not inspect the text."
+license = "MIT"
 repository = "https://github.com/SuperInstance/conservation-enforcer-rs"
 homepage = "https://github.com/SuperInstance/conservation-enforcer-rs"
 readme = "README.md"
