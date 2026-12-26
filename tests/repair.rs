@@ -67,3 +67,38 @@ fn extreme_budgets_do_not_overflow() {
     e.replenish_budget(1);
     assert!(e.enforce("q", "a").allowed);
 }
+
+#[test]
+fn long_replies_are_judged_quickly() {
+    use conservation_enforcer::{policies, ConservationEnforcer};
+    let text: String = (0..100_000).map(|i| format!("w{i} ")).collect();
+    let started = std::time::Instant::now();
+    for policy in [
+        policies::repetition_policy(300),
+        policies::information_density_policy(400),
+        policies::entropy_policy(2000),
+        policies::category_policy(150),
+    ] {
+        let r = ConservationEnforcer::new(policy, 1000).enforce(&text, &text);
+        assert!(r.allowed);
+    }
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+#[cfg(feature = "audit")]
+#[test]
+fn audit_reason_is_valid_json() {
+    use conservation_enforcer::audit::AuditLog;
+    let path = std::env::temp_dir().join(format!("ce-json-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let log = AuditLog::new(path.to_str().unwrap());
+    log.log("i", "o", false, Some("a\\b\n\"c\"\t"), 1, 0, 0, 1)
+        .unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(written.lines().count(), 1, "{written}");
+    assert!(
+        written.contains(r#""violation":"a\\b\n\"c\"\t""#),
+        "{written}"
+    );
+}

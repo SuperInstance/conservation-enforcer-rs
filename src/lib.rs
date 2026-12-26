@@ -673,33 +673,14 @@ impl FluxVM {
             }
             syscall::GET_REPETITION => {
                 let lowered = self.output_text.to_lowercase();
-                let words: Vec<&str> = lowered.split_whitespace().collect();
-                if words.is_empty() {
-                    self.regs.set(0, 0);
-                } else {
-                    let total = words.len() as u64;
-                    let mut max_count = 0u64;
-                    let mut seen: Vec<&str> = Vec::new();
-                    // Count the frequency of each distinct word once (the result is
-                    // the maximum frequency). Arithmetic is done in u64 so that
-                    // `count * 1000` cannot overflow for large inputs.
-                    for w in &words {
-                        if seen.contains(w) {
-                            continue;
-                        }
-                        seen.push(*w);
-                        let c = words.iter().filter(|&&x| x == *w).count() as u64;
-                        if c > max_count {
-                            max_count = c;
-                        }
-                    }
-                    self.regs.set(0, ((max_count * 1000) / total) as u32);
-                }
+                let (counts, total) = word_counts(&lowered);
+                let max_count = counts.values().copied().max().unwrap_or(0);
+                self.regs.set(0, ((max_count * 1000) / total.max(1)) as u32);
             }
             syscall::GET_CATEGORY => {
                 let iw_lowered = self.input_text.to_lowercase();
                 let ow_lowered = self.output_text.to_lowercase();
-                let iw: Vec<&str> = iw_lowered.split_whitespace().collect();
+                let iw: std::collections::BTreeSet<&str> = iw_lowered.split_whitespace().collect();
                 let ow: Vec<&str> = ow_lowered.split_whitespace().collect();
                 if ow.is_empty() {
                     self.regs.set(0, 0);
@@ -722,42 +703,19 @@ impl FluxVM {
             }
             syscall::GET_UNIQUE_RATIO => {
                 let lowered = self.output_text.to_lowercase();
-                let words: Vec<&str> = lowered.split_whitespace().collect();
-                if words.is_empty() {
-                    self.regs.set(0, 1000);
-                } else {
-                    let total = words.len() as u64;
-                    let mut unique: Vec<&str> = Vec::new();
-                    for w in &words {
-                        if !unique.contains(w) {
-                            unique.push(*w);
-                        }
-                    }
-                    self.regs
-                        .set(0, (((unique.len() as u64) * 1000) / total) as u32);
-                }
+                let (counts, total) = word_counts(&lowered);
+                let ratio = (counts.len() as u64 * 1000).checked_div(total);
+                self.regs.set(0, ratio.unwrap_or(1000) as u32);
             }
             syscall::GET_ENTROPY => {
                 let lowered = self.output_text.to_lowercase();
-                let words: Vec<&str> = lowered.split_whitespace().collect();
-                if words.is_empty() {
-                    self.regs.set(0, 0);
-                } else {
-                    let total = words.len() as f32;
-                    // count frequencies
-                    let mut counted = Vec::new();
-                    let mut ent = 0.0f32;
-                    for w in &words {
-                        if counted.contains(w) {
-                            continue;
-                        }
-                        counted.push(*w);
-                        let c = words.iter().filter(|&&x| x == *w).count() as f32;
-                        let p = c / total;
-                        ent -= p * log2_f32(p);
-                    }
-                    self.regs.set(0, (ent * 1000.0) as u32);
+                let (counts, total) = word_counts(&lowered);
+                let mut ent = 0.0f32;
+                for &c in counts.values() {
+                    let p = c as f32 / total as f32;
+                    ent -= p * log2_f32(p);
                 }
+                self.regs.set(0, (ent * 1000.0) as u32);
             }
             syscall::GET_CALL_COUNT => {
                 self.regs.set(0, self.call_count as u32);
@@ -770,6 +728,17 @@ impl FluxVM {
             _ => {}
         }
     }
+}
+
+/// How often each word occurs, and how many words there are.
+fn word_counts(text: &str) -> (std::collections::BTreeMap<&str, u64>, u64) {
+    let mut counts = std::collections::BTreeMap::new();
+    let mut total = 0u64;
+    for word in text.split_whitespace() {
+        *counts.entry(word).or_insert(0u64) += 1;
+        total += 1;
+    }
+    (counts, total)
 }
 
 impl Default for FluxVM {
@@ -1090,7 +1059,20 @@ fn format_json_string(s: &str) -> String {
     if s == "null" {
         return s.to_string();
     }
-    format!("\"{}\"", s.replace('"', "\\\""))
+    let mut out = String::from('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
