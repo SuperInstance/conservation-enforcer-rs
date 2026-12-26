@@ -1109,7 +1109,8 @@ fn audit_log_read_all_returns_logged_lines() {
     log.clear();
     assert!(log.read_all().is_empty());
 
-    log.log("question", "answer", true, None, 0, 12, 500, 1);
+    log.log("question", "answer", true, None, 0, 12, 500, 1)
+        .unwrap();
     log.log(
         "question",
         "answer",
@@ -1119,7 +1120,8 @@ fn audit_log_read_all_returns_logged_lines() {
         7,
         500,
         2,
-    );
+    )
+    .unwrap();
 
     let records = log.read_all();
     assert_eq!(

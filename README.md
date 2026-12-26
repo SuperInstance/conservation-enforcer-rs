@@ -2,12 +2,11 @@
 
 ![Crates.io](https://img.shields.io/crates/v/si-conservation-enforcer)
 ![Rust](https://img.shields.io/badge/rust-stable-orange)
-![Tests](https://img.shields.io/badge/tests-150%2B-brightgreen)
 ![License](https://img.shields.io/github/license/SuperInstance/conservation-enforcer-rs)
 
 **FLUX bytecode conservation-law enforcement for LLM outputs.**
 
-A deterministic, auditable policy layer that wraps any LLM call — proving that AI behavior can be governed by the same mathematical conservation principles that govern physics. This is the Rust port of the [Python conservation-enforcer](https://github.com/SuperInstance/conservation-enforcer), built for zero-dependency, `no_std`-capable deployment.
+A deterministic, auditable policy layer that wraps any LLM call. The checks are simple word statistics (length, repetition, word overlap, entropy), not an understanding of the text. This is the Rust port of the [Python conservation-enforcer](https://github.com/SuperInstance/conservation-enforcer), built for zero-dependency, `no_std`-capable deployment.
 
 ---
 
@@ -17,7 +16,7 @@ Part of [Working Animal Architecture](https://github.com/SuperInstance/AI-Writin
 
 > *You can't lie to bytecode. It doesn't have opinions, it just executes instructions.*
 
-```
+```text
 User Request → LLM Call → [FLUX Conservation Validator] → Response
                                     ↓
                               If violation: return correction
@@ -39,7 +38,7 @@ User Request → LLM Call → [FLUX Conservation Validator] → Response
 > support as a stated goal, not a working configuration. The `wasm32-unknown-unknown`
 > target (with `std`) is supported.
 
-## Installation
+## Install
 
 ```bash
 cargo add si-conservation-enforcer
@@ -49,14 +48,7 @@ Or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-si-conservation-enforcer = "0.1"
-```
-
-For `no_std` / embedded / WASM:
-
-```toml
-[dependencies]
-si-conservation-enforcer = { version = "0.1", default-features = false }
+si-conservation-enforcer = "0.2"   # see crates.io
 ```
 
 ## Quick Start
@@ -99,6 +91,7 @@ fn main() {
 use conservation_enforcer::{ConservationEnforcer, policies::length_budget_policy};
 
 let mut enforcer = ConservationEnforcer::new(length_budget_policy(500), 500);
+# fn call_your_llm(_: &str) -> String { "Qubits.".to_string() }
 
 let result = enforcer.enforce_with_llm("Explain quantum computing", |prompt| {
     // Your LLM call here (async-openai, reqwest, etc.)
@@ -109,6 +102,8 @@ let result = enforcer.enforce_with_llm("Explain quantum computing", |prompt| {
 ### Catch violations in action
 
 ```rust
+use conservation_enforcer::{policies, ConservationEnforcer};
+
 let policy = policies::repetition_policy(300); // max 30% repetition
 let mut enforcer = ConservationEnforcer::new(policy, 1000);
 
@@ -120,52 +115,62 @@ assert_eq!(r.violation.unwrap().reason, "Excessive repetition detected");
 
 ## Conservation Laws
 
+Policy limits are held to 0 to 65535; `max_expansion` is at most 1000.
+
 Seven conservation laws, each analogous to a thermodynamic principle:
 
 ### 1. Length Budget *(Information Quantity)*
 ```rust
+# use conservation_enforcer::policies;
 let policy = policies::length_budget_policy(500);
 ```
 Output cannot exceed the allocated information budget. Like energy conservation — you can't output more information than allocated.
 
 ### 2. Repetition Limit *(Information Diversity)*
 ```rust
+# use conservation_enforcer::policies;
 let policy = policies::repetition_policy(300); // max 30%
 ```
 Output must maintain word diversity. Degenerate repetition is the informational equivalent of thermal equilibrium.
 
 ### 3. Category Confinement *(Topical Coherence)*
 ```rust
+# use conservation_enforcer::policies;
 let policy = policies::category_policy(150); // 15% overlap required
 ```
 Output must stay within the semantic domain of the input.
 
 ### 4. Entropy Floor *(Information Density)*
 ```rust
+# use conservation_enforcer::policies;
 let policy = policies::entropy_policy(2000); // 2.0 bits/word minimum
 ```
 Output must have sufficient Shannon entropy — no low-information rambling.
 
 ### 5. Information Density *(Token Efficiency)*
 ```rust
+# use conservation_enforcer::policies;
 let policy = policies::information_density_policy(400); // 40% unique tokens
 ```
 Ratio of unique tokens to total tokens must meet threshold.
 
 ### 6. Scope Discipline *(Topic Boundary)*
 ```rust
+# use conservation_enforcer::policies;
 let policy = policies::scope_discipline_policy(120, 10);
 ```
 Topical overlap check AND output length expansion limit (10× input).
 
 ### 7. Budget Decay *(Temporal Conservation)*
 ```rust
+# use conservation_enforcer::policies;
 let policy = policies::budget_decay_policy(50, 10, 100);
 ```
 The enforcement budget itself is a conserved quantity that decays with each call.
 
 ### Combined Policy *(All Laws)*
 ```rust
+# use conservation_enforcer::policies;
 let policy = policies::combined_policy(
     500,    // max_tokens
     300,    // max_repetition
@@ -293,34 +298,35 @@ The assembler supports higher-level pseudo-instructions that expand to multiple 
 | `audit` | ❌ | JSON Lines audit logging to files |
 | `metrics` | ❌ | Metrics collection and export |
 
-> **Note:** A `no_std`/embedded build (`default-features = false`) is a stated
-> goal but does **not** currently compile (see `no_std` status above). The
-> snippet below is the intended usage once that port lands; it is not functional today.
->
-> ```toml
-> [dependencies]
-> # Not yet working — requires the unfinished no_std port.
-> si-conservation-enforcer = { version = "0.1", default-features = false }
-> ```
-
 ### Audit Logging
 
 ```rust
-// Enable audit feature in Cargo.toml:
-// si-conservation-enforcer = { version = "0.1", features = ["audit"] }
+# #[cfg(feature = "audit")]
+# {
+// Cargo.toml: si-conservation-enforcer = { version = "0.2", features = ["audit"] }
+use conservation_enforcer::{policies, ConservationEnforcer};
+let policy = policies::repetition_policy(300);
 
 let mut enforcer = ConservationEnforcer::new(policy, 1000);
-enforcer.enable_audit("audit.jsonl");
+enforcer.enable_audit(&std::env::temp_dir().join("audit.jsonl").to_string_lossy());
+// `enforcer.audit_failures()` counts entries that could not be written.
 
 // Every enforcement call is logged:
 // {"timestamp":"2025-01-15T12:00:00Z","input_hash":"...","allowed":true,...}
+# enforcer.enforce("q", "a");
+# assert_eq!(enforcer.audit_failures(), 0);
+# }
 ```
 
 ### Metrics Collection
 
 ```rust
-// Enable metrics feature:
-// si-conservation-enforcer = { version = "0.1", features = ["metrics"] }
+# #[cfg(feature = "metrics")]
+# {
+# use conservation_enforcer::{policies, ConservationEnforcer};
+# let mut enforcer = ConservationEnforcer::new(policies::repetition_policy(300), 1000);
+# let result = enforcer.enforce("q", "a");
+// Cargo.toml: si-conservation-enforcer = { version = "0.2", features = ["metrics"] }
 
 use conservation_enforcer::metrics::MetricsCollector;
 
@@ -329,6 +335,7 @@ metrics.record(result.allowed, result.violation.as_ref().map(|v| v.reason.as_str
 
 let snapshot = metrics.snapshot();
 println!("Block rate: {:.1}%", snapshot.block_rate * 100.0);
+# }
 ```
 
 This crate is a Rust implementation of the same FLUX ISA and policy
@@ -341,7 +348,7 @@ component mapping, not a parity guarantee.
 
 ## Architecture
 
-```
+```text
 src/
 └── lib.rs
     ├── Op (opcode enum, 33 instructions)
@@ -361,7 +368,7 @@ src/
     └── metrics (MetricsCollector, feature-gated)
 
 tests/
-└── integration.rs  Integration test suite (~80 tests; 150+ tests total with unit + doc tests)
+└── integration.rs  Integration test suite 
 ```
 
 ### No External Dependencies
@@ -371,7 +378,7 @@ The entire crate — VM, assembler, enforcer, policies, audit, metrics — has *
 ## Testing
 
 ```bash
-# Run all 150+ tests
+# Run all tests
 cargo test
 
 # Run with output
@@ -392,10 +399,8 @@ cargo test test_policy_   # Policy compilation
 | Package | `pip install conservation-enforcer` | `cargo add si-conservation-enforcer` |
 | Repo | [conservation-enforcer](https://github.com/SuperInstance/conservation-enforcer) | [conservation-enforcer-rs](https://github.com/SuperInstance/conservation-enforcer-rs) (this) |
 | Dependencies | stdlib only | zero external deps |
-| `no_std` | N/A | ✅ (`default-features = false`) |
-| Bytecode compat | ✅ | ✅ — binary-compatible bytecode |
-
-The same FLUX bytecode runs on both implementations. You can assemble a policy in Python and execute it in Rust, and vice versa.
+| `no_std` | N/A | not yet |
+| Bytecode compat | design goal | not verified |
 
 ## Ecosystem
 
@@ -412,6 +417,10 @@ The same FLUX bytecode runs on both implementations. You can assemble a policy i
 ### Conservation Theory
 - [conservation-law-rs](https://github.com/SuperInstance/conservation-law-rs) — Conservation laws for agent dynamics
 - [AI-Writings](https://github.com/SuperInstance/AI-Writings) — Paradigm essays
+
+## Version history
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

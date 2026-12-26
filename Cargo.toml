@@ -1,9 +1,10 @@
 [package]
 name = "si-conservation-enforcer"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["SuperInstance"]
 license = "MIT"
+exclude = ["AGENT.md", "CLAUDE.md", "memory/"]
 description = "FLUX bytecode conservation-law enforcement for LLM outputs (Rust)"
 repository = "https://github.com/SuperInstance/conservation-enforcer-rs"
 homepage = "https://github.com/SuperInstance/conservation-enforcer-rs"
