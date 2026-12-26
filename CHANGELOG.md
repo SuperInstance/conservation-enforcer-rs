@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.2.0]
 
 ### Changed (behaviour)
+- The licence is MIT everywhere.
 - A policy that does not reach `HALT` is blocked with violation code 4. This includes an empty policy, which used to allow everything.
 - `EnforcementResult` has a new field, `audit_error`. It is set when auditing is enabled and the verdict was not written. Before, the error was dropped.
 - `replenish_budget` saturates instead of overflowing.
