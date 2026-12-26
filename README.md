@@ -4,31 +4,46 @@ Rust implementation of the Conservation Enforcer for FLUX bytecode conservation-
 
 ## Description
 
-This is a Rust library for enforcing conservation laws on LLM outputs using FLUX bytecode, inspired by the Python `conservation-enforcer` package.
+This library runs a FLUX bytecode policy and passes LLM output through only if the policy halts within a cycle limit. It is inspired by the Python `conservation-enforcer` package.
+
+## What is judged
+
+- The policy reaches `HALT` without a VM error.
+- It takes no more cycles than the limit.
+
+## What is not judged
+
+- **The text.** The policy never sees the prompt or the output. Every text gets the same verdict. This is not a content filter.
+- **Use over time.** The budget is a limit for each call. Calls do not use it up. `remaining_budget` returns that limit.
+- **Agent messaging.** The VM ignores `TELL`, `ASK`, `DELEGATE` and `BROADCAST`.
+
+If auditing is on and the log cannot be written, the verdict carries `audit_error`. `allowed` is not changed, so check the field if the log matters.
+
+This crate is not `si-conservation-enforcer`, which is a different crate with its own policies.
 
 ## Installation
 
 Add this to your `Cargo.toml`:
 
 ```toml
-conservation-enforcer-rs = { git = "https://github.com/SuperInstance/conservation-enforcer-rs" }
+conservation-enforcer-rs = "0.2"
 ```
 
 ## Usage
 
 ```rust
-use conservation_enforcer_rs::{ConservationEnforcer, EnforcementResult};
+use conservation_enforcer_rs::ConservationEnforcer;
 
-fn main() {
-    // Example policy bytecode (replace with actual FLUX bytecode)
-    let policy_bytecode = vec![0, 1, 2, 3];
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The smallest policy that passes: HALT.
+    let policy_bytecode = vec![0x80];
     let mut enforcer = ConservationEnforcer::new(
         policy_bytecode,
-        1000, // budget
-        None, // correction template (use default)
+        1000,  // cycle limit per call
+        None,  // correction template (use default)
         false, // enable_audit
-        None, // audit_path
-    );
+        None,  // audit_path
+    )?;
 
     let result = enforcer.enforce("What is AI?", "AI is intelligent.");
     if result.allowed {
@@ -36,6 +51,7 @@ fn main() {
     } else {
         println!("Blocked: {:?}", result.violation);
     }
+    Ok(())
 }
 ```
 

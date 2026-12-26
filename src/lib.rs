@@ -1,11 +1,17 @@
-// conservation-enforcer-rs
-// Conservation-law enforcement for LLM outputs, backed by a FLUX VM policy.
-//
-// The policy bytecode is stored verbatim and re-executed against every
-// candidate LLM output. If the VM returns Ok(cycles) where cycles <= budget,
-// the output is allowed. If the VM errors out, or burns more cycles than the
-// configured budget, the output is blocked and a correction template is
-// returned instead.
+//! Runs a FLUX bytecode policy and lets LLM output through only if the policy
+//! halts within a cycle limit.
+//!
+//! **The text is never inspected.** Neither the prompt nor the output is given
+//! to the policy program, so every text gets the same verdict from the same
+//! policy and limit. This is not a content filter. What is judged is the
+//! policy run itself:
+//!
+//! - it reaches `HALT` (opcode `0x80`) without a VM error, and
+//! - it takes no more cycles than the limit, which applies to each call.
+//!
+//! The policy is run again on every [`ConservationEnforcer::enforce`] call.
+//! fluxvm treats its agent messaging opcodes (`TELL`, `ASK`, `DELEGATE`,
+//! `BROADCAST`) as no-ops, so a policy that relies on them is not enforced.
 
 use fluxvm::error::FluxError;
 use fluxvm::vm::Interpreter;
@@ -24,6 +30,10 @@ pub struct EnforcementResult {
     pub violation: Option<Violation>,
     /// Number of FLUX VM cycles the most recent `enforce` call consumed.
     pub cycles: u64,
+    /// Set when auditing was enabled but this verdict was not written to the
+    /// audit log. It does not change `allowed`; check it if the log matters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_error: Option<String>,
 }
 
 impl EnforcementResult {
@@ -34,6 +44,7 @@ impl EnforcementResult {
             output,
             violation: None,
             cycles: 0,
+            audit_error: None,
         }
     }
 
@@ -44,6 +55,7 @@ impl EnforcementResult {
             output,
             violation: Some(Violation { reason, code }),
             cycles: 0,
+            audit_error: None,
         }
     }
 }
@@ -62,9 +74,9 @@ pub struct Violation {
 pub struct ConservationEnforcer {
     /// Raw FLUX policy bytecode, executed on every `enforce` call.
     pub policy: Vec<u8>,
-    /// Current conservation budget (cycle allowance remaining).
+    /// Cycle limit for each `enforce` call. Calls do not use it up.
     pub budget: i64,
-    /// Snapshot of the budget at construction, used by `reset_budget`.
+    /// Snapshot of the limit at construction, used by `reset_budget`.
     initial_budget: i64,
     /// Replacement string handed back when output is blocked.
     pub correction_template: String,
@@ -132,30 +144,34 @@ impl ConservationEnforcer {
         self.call_count
     }
 
-    /// Remaining conservation budget (in cycles).
+    /// The cycle limit applied to each `enforce` call.
+    pub fn cycle_limit_per_call(&self) -> i64 {
+        self.budget
+    }
+
+    /// Same as [`Self::cycle_limit_per_call`]. Despite the name, nothing is
+    /// used up: the limit applies to each call separately.
     pub fn remaining_budget(&self) -> i64 {
         self.budget
     }
 
-    /// Add cycles back to the budget (e.g. after a cooldown).
+    /// Raise the per-call cycle limit. Saturates at `i64::MAX`.
     /// Panics on negative amounts; replenishment must be non-negative.
     pub fn replenish_budget(&mut self, amount: i64) {
         if amount < 0 {
             panic!("replenish amount must be non-negative");
         }
-        self.budget += amount;
+        self.budget = self.budget.saturating_add(amount);
     }
 
-    /// Restore the budget to its initial value.
+    /// Restore the per-call cycle limit to its initial value.
     pub fn reset_budget(&mut self) {
         self.budget = self.initial_budget;
     }
 
-    /// Run the LLM output through the FLUX policy VM.
+    /// Run the policy, and pass `llm_output` through if the policy allows.
     ///
-    /// `user_input` is the original prompt (not used by the policy today,
-    /// but kept for forward compatibility with policies that tokenize or
-    /// compute entropy across both input and output).
+    /// The policy never sees `user_input` or `llm_output`.
     ///
     /// Returns an `EnforcementResult`. Allowed outputs carry the original
     /// LLM text; blocked outputs carry the configured correction template.
@@ -163,18 +179,25 @@ impl ConservationEnforcer {
         self.call_count += 1;
 
         let mut vm = Interpreter::new(&self.policy);
-        let verdict = match vm.execute() {
-            Ok(cycles) if (cycles as i64) <= self.budget => EnforcementResult {
-                allowed: true,
-                output: llm_output.to_string(),
-                violation: None,
-                cycles,
-            },
-            Ok(cycles) => {
+        let mut verdict = match vm.execute() {
+            Ok(cycles) if i64::try_from(cycles).map_or(true, |c| c > self.budget) => {
                 let msg = format!("cycle budget exceeded: {} > {}", cycles, self.budget);
                 let correction = self.correction_template.replace("{reason}", &msg);
                 EnforcementResult::blocked(correction, msg, 1)
             }
+            // Running off the end, or a cut-off instruction, is not a pass.
+            Ok(cycles) if !vm.halted => {
+                let msg = "policy ended without reaching HALT".to_string();
+                let correction = self.correction_template.replace("{reason}", &msg);
+                EnforcementResult {
+                    cycles,
+                    ..EnforcementResult::blocked(correction, msg, 4)
+                }
+            }
+            Ok(cycles) => EnforcementResult {
+                cycles,
+                ..EnforcementResult::allowed(llm_output.to_string())
+            },
             Err(FluxError::CycleBudgetExceeded(cycles)) => {
                 let msg = format!("cycle limit exceeded at {} cycles", cycles);
                 let correction = self.correction_template.replace("{reason}", &msg);
@@ -188,21 +211,26 @@ impl ConservationEnforcer {
         };
 
         if self.enable_audit {
-            if let Some(path) = &self.audit_path {
-                let _ = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .and_then(|mut f| {
-                        use std::io::Write;
-                        let line = serde_json::to_string(&verdict).unwrap_or_default();
-                        writeln!(f, "{}", line)
-                    });
+            if let Err(e) = append_audit(self.audit_path.as_deref(), &verdict) {
+                verdict.audit_error = Some(e);
             }
         }
 
         verdict
     }
+}
+
+/// Append one verdict to the JSONL audit log.
+fn append_audit(path: Option<&str>, verdict: &EnforcementResult) -> Result<(), String> {
+    use std::io::Write;
+    let path = path.ok_or("audit enabled but no audit_path set")?;
+    let line = serde_json::to_string(verdict).map_err(|e| e.to_string())?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| writeln!(f, "{line}"))
+        .map_err(|e| format!("cannot write {path}: {e}"))
 }
 
 #[cfg(test)]
@@ -261,12 +289,13 @@ mod tests {
         assert!(r.violation.is_none());
     }
 
+    // Before 0.2.0 this asserted that an empty policy allows the output.
     #[test]
-    fn empty_policy_with_high_budget_allows() {
+    fn empty_policy_with_high_budget_blocks() {
         let mut enforcer = ConservationEnforcer::new(vec![], 10_000, None, false, None).unwrap();
         let result = enforcer.enforce("Hello", "Hello world");
-        assert!(result.allowed, "empty policy should allow short output");
-        assert_eq!(result.output, "Hello world");
+        assert!(!result.allowed, "an empty policy shows nothing");
+        assert_eq!(result.violation.unwrap().code, 4);
     }
 
     #[test]
