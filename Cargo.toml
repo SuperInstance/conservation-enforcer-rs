@@ -1,6 +1,6 @@
 [package]
 name = "conservation-enforcer-rs"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Passes LLM output through only if a FLUX bytecode policy halts within a cycle limit. Does not inspect the text."
 license = "MIT"
